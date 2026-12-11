@@ -8,6 +8,7 @@ from dataset import download_enwik8, ByteSequenceDataset
 from model import Encoder, Decoder
 
 theta = 0.3  # max angle for noise cone in radians
+n_chunks = 8
 
 def sample_cone_noise(h, theta_max):
     """
@@ -33,6 +34,39 @@ def sample_cone_noise(h, theta_max):
     # 3) combine: rotate e_z -> h implicitly via the (h, u) frame
     return cos_theta * h + sin_theta * u
 
+def chunked_cos_loss(h_recon, h, k):
+    *batch, n = h.shape
+    d = n // k
+    a = h_recon.view(*batch, k, d)
+    b = h.view(*batch, k, d)
+    cos_per_chunk = (a * b).sum(-1)  # (..., k), each in [-1, 1] if both unit
+    return (1 - cos_per_chunk).mean()  # mean over batch and chunks
+
+def sample_cone_noise_chunked(h, theta_max, k):
+    *batch, n = h.shape
+    d = n // k
+    h_chunks = h.view(*batch, k, d)
+    # apply your existing cone sampler per chunk
+    g = torch.randn_like(h_chunks)
+    g = g - (g * h_chunks).sum(-1, keepdim=True) * h_chunks
+    u = F.normalize(g, dim=-1)
+    c_min = math.cos(theta_max)
+    cos_t = c_min + (1 - c_min) * torch.rand(*batch, k, 1, device=h.device, dtype=h.dtype)
+    sin_t = torch.sqrt((1 - cos_t**2).clamp(min=0))
+    noised = cos_t * h_chunks + sin_t * u
+    return noised.view(*batch, n)
+
+def init_chunked_state(batch_size, state_dim, n_chunks, device):
+    #h = torch.zeros((batch_size, state_dim), device=device)
+    #h[:, 0] = 1.0  # initial state with first dimension set to 1, rest 0
+    #return h
+    #this doesnt work - each chunk needs a 1 in the first dim!
+    h = torch.zeros((batch_size, state_dim), device=device)
+    chunk_size = state_dim // n_chunks
+    for i in range(n_chunks):
+        h[:, i * chunk_size] = 1.0
+    return h
+
 def train_model():
     wandb.init(project="recoder", config={
         "state_dim": 256,
@@ -45,6 +79,9 @@ def train_model():
         "eps": 1e-7,  # small constant for numerical stability
     })
     cfg = wandb.config
+    #compute how many different states could be represented on the hypersphere 
+    #with a minimum angle of 2*theta between them.
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     data = download_enwik8()
     dataset = ByteSequenceDataset(data, block_size=cfg.block_size)
@@ -52,31 +89,29 @@ def train_model():
     loader = DataLoader(dataset, batch_size=cfg.batch_size, shuffle=True, drop_last=True)
     eval_loader = DataLoader(eval_dataset, batch_size=cfg.batch_size, shuffle=False, drop_last=True)
 
-    encoder = Encoder(cfg.state_dim).to(device)
-    decoder = Decoder(cfg.state_dim).to(device)
+    encoder = Encoder(cfg.state_dim, n_chunks=n_chunks).to(device)
+    decoder = Decoder(cfg.state_dim, n_chunks=n_chunks).to(device)
     opt = torch.optim.Adam(list(encoder.parameters()) + list(decoder.parameters()), lr=cfg.lr)
 
     global_step = 0
     for epoch in range(cfg.epochs):
         for batch, eval_batch in zip(loader, eval_loader):
             x_seq = batch.to(device)
-            h = torch.zeros((cfg.batch_size, cfg.state_dim), device=device)
-            h[:, 0] = 1.0 # initial h with first dimension set to 1, rest 0
+            h = init_chunked_state(cfg.batch_size, cfg.state_dim, n_chunks, device)
             for t in range(x_seq.size(1)):
                 x_t = x_seq[:, t]
 
                 # encoder output on sphere
-                h_next = F.normalize(encoder(h, x_t), dim=-1)
+                h_next = encoder(h, x_t)
 
                 # add noise in a cone around h_next
-                h_next_noised = sample_cone_noise(h_next, cfg.theta)
+                h_next_noised = sample_cone_noise_chunked(h_next, theta_max=cfg.theta, k=n_chunks)
 
                 # decoder reconstructs previous state and input
                 h_recon, logits = decoder(h_next_noised)
-                h_recon = F.normalize(h_recon, dim=-1)
 
                 # cosine loss on sphere, CE loss for bytes
-                loss_h = torch.acos((h_recon * h).sum(-1).clamp(-1+cfg.eps, 1-cfg.eps)).mean()
+                loss_h = chunked_cos_loss(h_recon, h, k=n_chunks)
                 loss_x = F.cross_entropy(logits, x_t)
 
                 # cosine similarity matrix over batch
@@ -105,7 +140,7 @@ def train_model():
                         "state/mean_cos_sim": successive_cos_sim.mean().item(),
                         "state/mean_std": h_next.std(dim=0).mean().item(),
                         "state/delta_norm": (h_next - h).norm(dim=-1).mean().item(),
-                        "state/reconstruction_cos_sim": (F.normalize(h_recon, dim=-1) * h).sum(dim=-1).mean().item(),
+                        "state/reconstruction_cos_sim": (h_recon * h).sum(dim=-1).mean().item(),
                         "state/successive_cos_sim": (h_next * h).sum(dim=-1).mean().item(),
                         "step": global_step,
                     })
@@ -121,7 +156,6 @@ def train_model():
                 h_seq[0][:, 0] = 1.0
                 for t in range(x_seq.size(1)):
                     h_seq[t + 1] = encoder(h_seq[t], x_seq[:, t])
-                    h_seq[t + 1] = F.normalize(h_seq[t + 1], dim=-1)  # ensure unit norm
 
                 h_rev = h_seq[-1]
                 x_correct = [] #binary if reconstruction is correct
@@ -129,7 +163,6 @@ def train_model():
                 for t in reversed(range(x_seq.size(1))):
                     correct_token = x_seq[:, t] # ground truth token for timestep t
                     h_recon, logits = decoder(h_rev)
-                    h_recon = F.normalize(h_recon, dim=-1)  # ensure unit norm
                     h_rev = h_recon
                     pred_token = logits.argmax(dim=-1)
                     is_correct = (pred_token == correct_token)
